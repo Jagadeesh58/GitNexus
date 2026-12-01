@@ -34,13 +34,7 @@ import {
   shouldRefuseRepairFtsWhileDirty,
   shouldStampFtsDirtyPhase,
 } from './search/fts-crash-marker.js';
-import {
-  evaluateAnalyzeWriteNeed,
-  pdgModeMismatch,
-  resolveAnalyzeStorageSlot,
-  resolvePdgConfig,
-} from './analyze-write-preflight.js';
-export { pdgModeMismatch, resolvePdgConfig };
+import { needsCertainAnalyzeWrite, resolveAnalyzeStorageSlot } from './analyze-write-preflight.js';
 import { PDG_EDGE_TYPES } from './lbug/pdg-emit-sink.js';
 import path from 'path';
 import fs from 'fs/promises';
@@ -230,6 +224,21 @@ import {
   readPreparedAnalysis,
 } from './analysis-publication.js';
 import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
+import {
+  DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
+  DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
+  DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
+} from './ingestion/cfg/emit.js';
+import {
+  DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
+  DEFAULT_PDG_MAX_TAINT_HOPS,
+} from './ingestion/taint/propagate.js';
+import {
+  DEFAULT_MAX_INTERPROC_HOPS,
+  DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
+} from './ingestion/taint/interproc-solver.js';
+import { DEFAULT_PDG_MAX_INTERPROC_EDGES } from './ingestion/taint/interproc-emit.js';
+import { taintModelVersion } from './ingestion/taint/typescript-model.js';
 
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
@@ -290,7 +299,7 @@ import {
 import { isGitNexusManagedPath } from '../storage/gitnexus-managed-paths.js';
 import { walkRepositoryPaths } from './ingestion/filesystem-walker.js';
 import { getMaxFileSizeBytes } from './ingestion/utils/max-file-size.js';
-import { includeDotDirsCoverage } from './ingestion/utils/include-dot-dirs.js';
+import { getIncludeDotDirs, includeDotDirsCoverage } from './ingestion/utils/include-dot-dirs.js';
 import {
   cacheRowCount,
   discardScopedEmbeddingSpills,
@@ -1106,9 +1115,41 @@ export const collectBranchCacheKeys = async (
  * defaults so an explicit-default run compares equal to a default run
  * (`0` = unlimited is preserved as `0`). Pure + exported for testing.
  */
-// PdgOptions, resolvePdgConfig, and pdgModeMismatch live in
-// ./analyze-write-preflight.ts and are re-exported above so CLI and core share
-// the exact same configuration and mismatch logic.
+type PdgOptions = Pick<
+  AnalyzeOptions,
+  | 'pdg'
+  | 'pdgMaxFunctionLines'
+  | 'pdgMaxEdgesPerFunction'
+  | 'pdgMaxReachingDefEdgesPerFunction'
+  | 'pdgMaxCdgEdgesPerFunction'
+  | 'pdgMaxTaintFindingsPerFunction'
+  | 'pdgMaxTaintHops'
+  | 'pdgMaxInterprocFindings'
+  | 'pdgMaxInterprocHops'
+  | 'pdgMaxInterprocEdges'
+>;
+
+export const resolvePdgConfig = (options: PdgOptions): RepoMeta['pdg'] =>
+  options.pdg === true
+    ? {
+        maxFunctionLines: options.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
+        maxEdgesPerFunction: options.pdgMaxEdgesPerFunction ?? DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
+        maxReachingDefEdgesPerFunction:
+          options.pdgMaxReachingDefEdgesPerFunction ??
+          DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
+        maxCdgEdgesPerFunction:
+          options.pdgMaxCdgEdgesPerFunction ?? DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
+        maxTaintFindingsPerFunction:
+          options.pdgMaxTaintFindingsPerFunction ?? DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
+        maxTaintHops: options.pdgMaxTaintHops ?? DEFAULT_PDG_MAX_TAINT_HOPS,
+        maxInterprocFindings: options.pdgMaxInterprocFindings ?? DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
+        maxInterprocHops: options.pdgMaxInterprocHops ?? DEFAULT_MAX_INTERPROC_HOPS,
+        maxInterprocEdges: options.pdgMaxInterprocEdges ?? DEFAULT_PDG_MAX_INTERPROC_EDGES,
+        taintModelVersion,
+        reachingDefSolver: 'ssa-sparse-v1',
+        hasCallSummary: true,
+      }
+    : undefined;
 
 /**
  * Whether streaming/chunked PDG graph emit (#2202) engages this run.
@@ -1193,7 +1234,17 @@ export const resolvePdgEmitChunkSize = (options: {
  * freshly built CFG layer, on→off would strand zombie BasicBlocks — so the
  * caller forces a full writeback. Pure + exported for testing.
  */
-// pdgModeMismatch is re-exported from ./analyze-write-preflight.ts above.
+export const pdgModeMismatch = (recorded: RepoMeta['pdg'], options: PdgOptions): boolean => {
+  const requested = resolvePdgConfig(options);
+  if (!requested && !recorded) return false;
+  if (!requested || !recorded) return true;
+  const reqRecord = requested as Record<string, unknown>;
+  const recRecord = recorded as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(reqRecord), ...Object.keys(recRecord)])) {
+    if (reqRecord[key] !== recRecord[key]) return true;
+  }
+  return false;
+};
 
 /**
  * The storage paths + resolved branch placement a run will write to. Computed
@@ -1615,27 +1666,16 @@ export async function runFullAnalysis(
 
   let writeTarget = await resolveWriteTarget(repoPath, options);
   const preflightMeta = await loadMeta(writeTarget.metaDir).catch(() => null);
-  const preflightVerdict = evaluateAnalyzeWriteNeed({
-    existingMeta: preflightMeta,
-    currentCommit: writeTarget.currentCommit,
-    storagePath: writeTarget.storagePath,
-    graphPath: writeTarget.placement.branch
-      ? writeTarget.lbugPath
-      : resolveGraphPath(writeTarget.storagePath),
-    options,
-    contentRetention,
-    cjkSegmentation: getSearchFTSCjkSegmentation(),
-    processDetectionBudget: resolveProcessDetectionBudget(
-      {
-        maxProcesses: options.maxProcesses,
-        maxProcessBranching: options.maxProcessBranching,
-        maxProcessTraceDepth: options.maxProcessTraceDepth,
-        maxEntryPointCandidates: options.maxEntryPointCandidates,
-      },
-      process.env,
-    ),
-  });
-  if (preflightVerdict.needsWrite === true) {
+  if (
+    needsCertainAnalyzeWrite({
+      existingMeta: preflightMeta,
+      repoHasGit: writeTarget.repoHasGit,
+      currentCommit: writeTarget.currentCommit,
+      force: options.force,
+      skills: options.skills,
+      repairFts: options.repairFts,
+    })
+  ) {
     await probeStoragePathWritable(writeTarget.storagePath);
     if (writeTarget.metaDir !== writeTarget.storagePath) {
       await probeStoragePathWritable(writeTarget.metaDir);
@@ -3004,24 +3044,22 @@ async function runFullAnalysisInner(
   applyCollectedForce();
 
   // ── Early-return: already up to date ──────────────────────────────
-  const prePipelineWriteNeed = evaluateAnalyzeWriteNeed({
-    existingMeta,
-    currentCommit,
-    storagePath,
-    graphPath: placement.branch ? lbugPath : resolveGraphPath(storagePath),
-    options,
-    contentRetention,
-    cjkSegmentation: getSearchFTSCjkSegmentation(),
-    processDetectionBudget,
-    expensiveGates: {
-      parserIdentityMismatch: false,
-      runnerIdentityMismatch: false,
-      ftsModeChanged,
-      storageCompactionNeeded: Boolean(storageCompactionReason),
-      workingTreeNeedsWrite: false,
-    },
-  });
-  if (existingMeta && prePipelineWriteNeed.needsWrite !== true) {
+  const includeDotDirsChanged =
+    JSON.stringify(existingMeta?.indexCoverage?.includeDotDirs ?? []) !==
+    JSON.stringify(getIncludeDotDirs());
+  if (
+    existingMeta &&
+    (!existingMeta.embeddingCheckpoint ||
+      (options.graphPublication &&
+        resumeEmbeddingCheckpoint &&
+        !existingMeta.embeddingCheckpoint.recovery)) &&
+    !options.force &&
+    !storageCompactionReason &&
+    existingMeta.lastCommit === currentCommit &&
+    !ftsModeChanged &&
+    !processDetectionMismatch &&
+    !includeDotDirsChanged
+  ) {
     // Non-git folders have currentCommit = '' — always rebuild since we can't detect changes
     if (currentCommit !== '') {
       // For git repos, even if HEAD matches lastCommit, the working tree

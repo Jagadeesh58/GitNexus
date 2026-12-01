@@ -17,7 +17,7 @@ import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
 import {
-  evaluateAnalyzeWriteNeed,
+  needsCertainAnalyzeWrite,
   resolveAnalyzePreflightDirs,
 } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
@@ -1126,22 +1126,18 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
 export const shouldSkipWritablePreflight = (
   existingMeta: Partial<RepoMeta> | null,
   currentCommit: string,
-  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache' | 'pdg'> & {
-    storagePath?: string;
+  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts'> & {
+    repoHasGit?: boolean;
   },
 ): boolean =>
-  evaluateAnalyzeWriteNeed({
+  !needsCertainAnalyzeWrite({
     existingMeta,
+    repoHasGit: options.repoHasGit ?? true,
     currentCommit,
-    storagePath: options.storagePath ?? '',
-    options: {
-      force: options.force,
-      skills: options.skills,
-      repairFts: options.repairFts,
-      useParseCache: options.parseCache !== false,
-      pdg: options.pdg,
-    },
-  }).needsWrite !== true;
+    force: options.force,
+    skills: options.skills,
+    repairFts: options.repairFts,
+  });
 
 const analyzeCommandImpl = async (
   inputPath?: string,
@@ -1289,8 +1285,7 @@ const analyzeCommandImpl = async (
   }
 
   // Preflight storage writability before heap respawn, globbing, and pipeline
-  // work. Skip only when an existing readable index looks up-to-date at HEAD
-  // so read-only up-to-date runs still reach the `Already up to date` fast path.
+  // work when a write is certain from existing metadata / commit / flags.
   if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
     try {
       const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, {
@@ -1299,29 +1294,20 @@ const analyzeCommandImpl = async (
         useParseCache: options.parseCache !== false,
         noShare: options.share === false,
         shareWith: options.shareWith,
-        branch: cliOptions?.branch,
+        branch: options.branch ?? cliOptions?.branch,
       });
       const existingMeta = await loadMeta(metaDir).catch(() => null);
       const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
-      const verdict = evaluateAnalyzeWriteNeed({
-        existingMeta,
-        currentCommit,
-        storagePath,
-        options: {
+      if (
+        needsCertainAnalyzeWrite({
+          existingMeta,
+          repoHasGit,
+          currentCommit,
           force: options.force,
           skills: options.skills,
           repairFts: options.repairFts,
-          useParseCache: options.parseCache !== false,
-          pdg: options.pdg,
-          routeHookConfig: {
-            routeFrameworkAliases: options.routeFrameworkAliases,
-            routeHandlerWrappers: options.routeHandlerWrappers,
-          },
-          springActuatorPath: options.springActuator,
-          asyncApiSpecPath: options.asyncapiSpec,
-        },
-      });
-      if (verdict.needsWrite === true) {
+        })
+      ) {
         await probeStoragePathWritable(storagePath);
         if (metaDir !== storagePath) {
           await probeStoragePathWritable(metaDir);

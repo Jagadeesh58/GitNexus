@@ -53,17 +53,13 @@ import {
 import { resolveGraphPath } from './shared-store.js';
 import {
   defaultStoragePath,
-  ensureStoragePathWritable,
-  InvalidStoragePathError,
   inspectResolvedStorage,
   inspectRegisteredStorage,
   inspectStoragePath,
   isTransientStorageInspection,
   LIST_STORAGE_REQUIREMENTS,
-  probeStoragePathWritable,
   requireDeletableStoragePath,
   StorageDeletionError,
-  StorageNotWritableError,
   type DiscoveryMetadataCache,
   type DiscoveryStorage,
   type StorageInspection,
@@ -86,7 +82,7 @@ export {
   InvalidStoragePathError,
   probeStoragePathWritable,
   StorageNotWritableError,
-};
+} from './storage-resolver.js';
 export { CONTENT_RETENTION_SCHEMA_VERSION } from './repo-meta.js';
 export type { ContentRetention, FtsProfile } from './repo-meta.js';
 export type { AnalyzerRunnerIdentity, RepoMeta };
